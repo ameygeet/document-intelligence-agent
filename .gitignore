@@ -1,0 +1,45 @@
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python virtual environment
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+**/__pycache__/
+*.py[cod]
+
+# Test and tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated outputs
+qa_history.xlsx
+*.log
+
+# Local databases and vector stores
+*.db
+chroma_db/
+vector_store/
+
+# Temporary files
+*.tmp
+*.temp
+
+# Uploaded documents and personal information
+documents/
+data/
+*.pdf
+*.docx
+
+# Generated exports and extracted data
+*.xlsx
+documents.json
+
+# Local vector database
+vector_db/

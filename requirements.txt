@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+python-multipart
+python-dotenv
+openai
+PyMuPDF
+python-docx
+Pillow
+pytesseract
+pandas
+openpyxl
+pdfplumber
+chromadb
+sentence-transformers
+rank-bm25
+pytest
