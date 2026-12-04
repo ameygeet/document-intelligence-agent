@@ -132,7 +132,7 @@ git clone https://github.com/YOUR_USERNAME/document-intelligence-agent.git
 cd document-intelligence-agent
 ```
 
-Replace `YOUR_USERNAME` with your GitHub username.
+Replace `ameygeet` with your GitHub username.
 
 ### 2. Create a virtual environment
 
