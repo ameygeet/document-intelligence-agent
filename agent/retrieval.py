@@ -965,7 +965,7 @@ def hybrid_search(
 
     bm25_results = bm25_search(
         query=query,
-        corpus=corpus,
+        corpus=filtered_corpus,
         document_name=document_name,
         top_k=TOP_K_BM25,
     )

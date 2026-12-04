@@ -1,26 +1,24 @@
+import logging
+import os
 from pathlib import Path
+from uuid import uuid4
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel
 
+logger = logging.getLogger(__name__)
 
+load_dotenv()
 from agent.document_agent import (
     process_document,
     store_processed_document,
     get_processed_documents,
 )
 
-
 from agent.agent import ask_agent, save_qa_to_excel
 
-from agent.retrieval import (
-    reset_indexes,
-    bm25_search,
-    vector_search,
-    hybrid_search,
-    ensure_indexes,
-)
-
+from agent.retrieval import reset_indexes
 
 # =========================================================
 # FASTAPI APPLICATION
@@ -31,7 +29,11 @@ app = FastAPI(
     description="AI agent for understanding documents",
     version="1.0.0",
 )
+# Load local-only debugging routes when explicitly enabled
+if os.getenv("ENABLE_LOCAL_DEBUG_ROUTES", "false").lower() == "true":
+    from local_debug_routes import router as local_debug_router
 
+    app.include_router(local_debug_router)
 
 # =========================================================
 # REQUEST MODELS
@@ -46,6 +48,8 @@ class QuestionRequest(BaseModel):
 # =========================================================
 
 DOCUMENTS_DIR = Path("documents")
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
+UPLOAD_CHUNK_SIZE = 1024 * 1024      # 1 MB
 
 DOCUMENTS_DIR.mkdir(
     parents=True,
@@ -140,55 +144,52 @@ async def upload_document(
             ),
         )
 
-
     # -----------------------------------------------------
-    # Save uploaded file
+    # Save upload safely
     # -----------------------------------------------------
 
-    destination = (
-        DOCUMENTS_DIR /
-        original_filename
-    )
-
+    stored_filename = f"{uuid4().hex}{file_extension}"
+    destination = DOCUMENTS_DIR / stored_filename
+    total_bytes = 0
 
     try:
+        with destination.open("xb") as output_file:
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_SIZE)
 
-        file_content = await file.read()
+                if not chunk:
+                    break
 
-        if not file_content:
+                total_bytes += len(chunk)
 
+                if total_bytes > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="File exceeds the 15 MB upload limit.",
+                    )
+
+                output_file.write(chunk)
+
+        if total_bytes == 0:
             raise HTTPException(
                 status_code=400,
                 detail="The uploaded file is empty.",
             )
 
-
-        destination.write_bytes(
-            file_content
-        )
-
-
     except HTTPException:
+        destination.unlink(missing_ok=True)
         raise
 
-
-    except Exception as exc:
-
-        import traceback
-
-        traceback.print_exc()
+    except Exception:
+        destination.unlink(missing_ok=True)
+        logger.exception("Failed to save uploaded document")
 
         raise HTTPException(
             status_code=500,
-            detail=(
-                f"Failed to save the uploaded file: "
-                f"{str(exc)}"
-            ),
-        ) from exc
-
+            detail="Failed to save the uploaded document.",
+        )
 
     finally:
-
         await file.close()
 
 
@@ -197,11 +198,10 @@ async def upload_document(
     # -----------------------------------------------------
 
     try:
-
         processed_document = process_document(
-            destination
+            destination,
+            original_filename=original_filename,
         )
-
 
     except FileNotFoundError as exc:
 
@@ -230,21 +230,13 @@ async def upload_document(
             detail=str(exc),
         ) from exc
 
-
-    except Exception as exc:
-
-        import traceback
-
-        traceback.print_exc()
+    except Exception:
+        logger.exception("Document processing failed")
 
         raise HTTPException(
-            status_code=500,
-            detail=(
-                f"Unexpected document processing error: "
-                f"{str(exc)}"
-            ),
-        ) from exc
-
+        status_code=500,
+        detail="Document processing failed. Check server logs.",
+    )
 
     # -----------------------------------------------------
     # Validate processed document
@@ -270,22 +262,13 @@ async def upload_document(
         store_processed_document(
             processed_document
         )
-
-
-    except Exception as exc:
-
-        import traceback
-
-        traceback.print_exc()
+    except Exception:
+        logger.exception("Failed to store processed document")
 
         raise HTTPException(
             status_code=500,
-            detail=(
-                f"Document was processed but could not "
-                f"be saved to the document store: {str(exc)}"
-            ),
-        ) from exc
-
+            detail="Document was processed but could not be saved.",
+        )
 
     # -----------------------------------------------------
     # Return result
@@ -293,18 +276,12 @@ async def upload_document(
 
     return {
         "message": "Document uploaded and processed successfully.",
-        "document": processed_document.get(
-            "document"
-        ),
-        "file_type": processed_document.get(
-            "file_type"
-        ),
-        "evidence_count": processed_document.get(
-            "evidence_count",
-            0,
-        ),
+        "original_filename": original_filename,
+        "stored_filename": destination.name,
+        "document": processed_document.get("document"),
+        "file_type": processed_document.get("file_type"),
+        "evidence_count": processed_document.get("evidence_count", 0),
     }
-
 
 # =========================================================
 # LIST PROCESSED DOCUMENTS
@@ -365,111 +342,6 @@ def reset_retrieval():
             status_code=500,
             detail=f"Could not reset retrieval indexes: {str(exc)}",
         ) from exc
-
-
-# =========================================================
-# DEBUG RETRIEVAL
-# =========================================================
-
-@app.get("/debug-retrieval")
-def debug_retrieval(query: str):
-
-    try:
-
-        corpus = ensure_indexes()
-
-
-        bm25_results = bm25_search(
-            query=query,
-            corpus=corpus,
-            top_k=20,
-        )
-
-
-        vector_results = vector_search(
-            query=query,
-            top_k=20,
-        )
-
-
-        hybrid_results = hybrid_search(
-            query=query,
-            top_k=15,
-        )
-
-
-        # -------------------------------------------------
-        # Safely format BM25 results
-        # -------------------------------------------------
-
-        formatted_bm25 = []
-
-        for item in bm25_results or []:
-
-            if not isinstance(item, dict):
-                continue
-
-            nested_item = item.get("item")
-
-            if not isinstance(nested_item, dict):
-                nested_item = {}
-
-            formatted_bm25.append(
-                {
-                    "document": nested_item.get(
-                        "document"
-                    ),
-                    "page": nested_item.get(
-                        "page"
-                    ),
-                    "content": nested_item.get(
-                        "content"
-                    ),
-                    "score": item.get(
-                        "score"
-                    ),
-                }
-            )
-
-
-        return {
-            "query": query,
-
-            "bm25_count": len(
-                bm25_results or []
-            ),
-
-            "bm25_results": formatted_bm25,
-
-            "vector_count": len(
-                vector_results or []
-            ),
-
-            "vector_results": (
-                vector_results or []
-            ),
-
-            "hybrid_count": len(
-                hybrid_results or []
-            ),
-
-            "hybrid_results": (
-                hybrid_results or []
-            ),
-        }
-
-
-    except Exception as exc:
-
-        import traceback
-
-        traceback.print_exc()
-
-        raise HTTPException(
-            status_code=500,
-            detail=f"Retrieval debug error: {str(exc)}",
-        ) from exc
-
 
 # =========================================================
 # ASK AGENT
@@ -658,7 +530,7 @@ def ask_question(
         # Return final response
         # -------------------------------------------------
 
-        
+
         response = {
             "question": question,
             "answer": answer,
@@ -745,246 +617,3 @@ def ask_question(
                 f"{str(exc)}"
             ),
         ) from exc
-
-
-# =========================================================
-# DEBUG TABLES
-# =========================================================
-
-@app.get("/debug-tables")
-def debug_tables():
-
-    try:
-
-        documents = get_processed_documents()
-
-        if documents is None:
-            documents = []
-
-
-        output = []
-
-
-        for document in documents:
-
-            if not isinstance(
-                document,
-                dict,
-            ):
-                continue
-
-
-            evidence_list = document.get(
-                "evidence",
-                [],
-            )
-
-
-            if not isinstance(
-                evidence_list,
-                list,
-            ):
-                continue
-
-
-            for evidence in evidence_list:
-
-                if not isinstance(
-                    evidence,
-                    dict,
-                ):
-                    continue
-
-
-                if evidence.get(
-                    "content_type"
-                ) == "table":
-
-                    output.append(
-                        {
-                            "document": evidence.get(
-                                "document"
-                            ),
-                            "page": evidence.get(
-                                "page"
-                            ),
-                            "content_type": evidence.get(
-                                "content_type"
-                            ),
-                            "content": evidence.get(
-                                "content"
-                            ),
-                        }
-                    )
-
-
-        return {
-            "table_count": len(output),
-            "tables": output[:10],
-        }
-
-
-    except Exception as exc:
-
-        import traceback
-
-        traceback.print_exc()
-
-        raise HTTPException(
-            status_code=500,
-            detail=f"Table debug error: {str(exc)}",
-        ) from exc
-
-
-# =========================================================
-# DEBUG PASSPORT
-# =========================================================
-
-@app.get("/debug/passport")
-def debug_passport():
-
-    try:
-
-        documents = get_processed_documents()
-
-        if documents is None:
-            documents = []
-
-
-        for document in documents:
-
-            if not isinstance(
-                document,
-                dict,
-            ):
-                continue
-
-
-            document_name = str(
-                document.get(
-                    "document",
-                    ""
-                )
-            ).strip()
-
-
-            if document_name == "nikhil_passport (1).pdf":
-
-                return {
-                    "document": document.get(
-                        "document"
-                    ),
-                    "document_type": document.get(
-                        "document_type"
-                    ),
-                    "evidence": document.get(
-                        "evidence",
-                        [],
-                    ),
-                }
-
-
-        return {
-            "error": "nikhil_passport (1).pdf not found"
-        }
-
-
-    except Exception as exc:
-
-        import traceback
-
-        traceback.print_exc()
-
-        raise HTTPException(
-            status_code=500,
-            detail=f"Passport debug error: {str(exc)}",
-        ) from exc
-
-
-# =========================================================
-# DEBUG VISION PASSPORT
-# =========================================================
-
-@app.get("/debug/vision-passport")
-def debug_vision_passport():
-
-    from pathlib import Path
-
-    from PIL import Image
-
-    import fitz
-
-
-    passport_path = Path(
-        "documents/nikhil_passport (1).pdf"
-    )
-
-
-    if not passport_path.exists():
-
-        return {
-            "error": "Passport file not found"
-        }
-
-
-    pdf = fitz.open(
-        passport_path
-    )
-
-
-    try:
-
-        page = pdf[0]
-
-
-        pixmap = page.get_pixmap(
-            matrix=fitz.Matrix(4, 4),
-            alpha=False,
-        )
-
-
-        image = Image.frombytes(
-            "RGB",
-            [
-                pixmap.width,
-                pixmap.height,
-            ],
-            pixmap.samples,
-        )
-
-
-        from agent.document_agent import (
-            vision_extract_document
-        )
-
-
-        result = vision_extract_document(
-            image=image,
-            document_name=passport_path.name,
-            page=1,
-            passport_mode=True,
-        )
-
-
-        return {
-            "vision_enabled": True,
-            "model": "qwen/qwen3.8-27b",
-            "result": result,
-        }
-
-
-    except Exception as exc:
-
-        import traceback
-
-        traceback.print_exc()
-
-        return {
-            "vision_enabled": False,
-            "error": str(exc),
-        }
-
-
-    finally:
-
-        pdf.close()

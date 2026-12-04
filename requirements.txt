@@ -2,7 +2,6 @@ fastapi
 uvicorn[standard]
 python-multipart
 python-dotenv
-openai
 PyMuPDF
 python-docx
 Pillow
@@ -14,3 +13,4 @@ chromadb
 sentence-transformers
 rank-bm25
 pytest
+groq

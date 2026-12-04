@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Any
 import base64
+import hashlib
 import json
 import os
 import re
@@ -85,15 +86,10 @@ else:
 # TESSERACT CONFIGURATION
 # ============================================================
 
-TESSERACT_PATH = Path(
-    r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-)
+TESSERACT_CMD = os.getenv("TESSERACT_CMD")
 
-if TESSERACT_PATH.exists():
-    pytesseract.pytesseract.tesseract_cmd = str(
-        TESSERACT_PATH
-    )
-
+if TESSERACT_CMD:
+    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
 
 # ============================================================
 # COMMON COUNTRY / PASSPORT CODES
@@ -207,58 +203,88 @@ def save_document_store(
             ensure_ascii=False
         )
 
+def get_document_fingerprint(document: dict[str, Any]) -> str:
+    """Identify duplicate processed documents independently of filename."""
+    evidence_list = document.get("evidence", [])
 
-def store_processed_document(
-    processed_document: dict[str, Any]
-) -> None:
+    if not isinstance(evidence_list, list):
+        evidence_list = []
 
-    store = load_document_store()
+    normalized_evidence = []
 
-    documents = store.get(
-        "documents",
-        []
+    for item in evidence_list:
+        if not isinstance(item, dict):
+            continue
+
+        # Ignore filename and storage path: they can differ
+        # even when the underlying document is identical.
+        normalized_evidence.append({
+            "page": item.get("page"),
+            "content_type": item.get("content_type"),
+            "field": str(item.get("field", "")).strip().lower(),
+            "value": item.get("value"),
+            "content": item.get("content", item.get("text", "")),
+            "description": item.get("description", ""),
+        })
+
+    normalized_evidence.sort(
+        key=lambda item: json.dumps(
+            item,
+            sort_keys=True,
+            ensure_ascii=False,
+            default=str,
+        )
     )
 
-    if not isinstance(
-        documents,
-        list
-    ):
+    serialized = json.dumps(
+        normalized_evidence,
+        sort_keys=True,
+        ensure_ascii=False,
+        default=str,
+    )
 
+    return hashlib.sha256(
+        serialized.encode("utf-8")
+    ).hexdigest()
+
+def store_processed_document(
+    processed_document: dict[str, Any],
+) -> None:
+    store = load_document_store()
+    documents = store.get("documents", [])
+
+    if not isinstance(documents, list):
         documents = []
 
-    document_name = processed_document.get(
-        "document"
+    new_fingerprint = get_document_fingerprint(
+        processed_document
     )
 
     updated_documents = []
 
-    for document in documents:
-
-        if not isinstance(
-            document,
-            dict
-        ):
-
+    for existing in documents:
+        if not isinstance(existing, dict):
             continue
 
-        if document.get(
-            "document"
-        ) != document_name:
+        # Replace an older version with the same display name.
+        same_name = (
+            str(existing.get("document", "")).strip().casefold()
+            == str(processed_document.get("document", "")).strip().casefold()
+        )
 
-            updated_documents.append(
-                document
-            )
+        # Also remove duplicate copies saved under another filename.
+        same_content = (
+            get_document_fingerprint(existing) == new_fingerprint
+        )
 
-    updated_documents.append(
-        processed_document
-    )
+        if same_name or same_content:
+            continue
 
+        updated_documents.append(existing)
+
+    updated_documents.append(processed_document)
     store["documents"] = updated_documents
-
-    save_document_store(
-        store
-    )
-
+    save_document_store(store)
 
 def get_processed_documents() -> list[dict[str, Any]]:
 
@@ -2389,30 +2415,21 @@ def process_image(
 # ============================================================
 
 def process_pdf(
-    path: str | Path
+    path: str | Path,
+    original_filename: str | None = None,
 ) -> dict[str, Any]:
 
     """
     Complete PDF processing pipeline.
 
-    Handles:
-
-    - selectable text
-    - scanned text
-    - OCR
-    - tables
-    - passport / identity documents
-    - vision fallback
-    - structured fields
-
-    The output is always normalized into one evidence list.
+    Handles selectable text, OCR, tables, passports,
+    identity documents, vision fallback, and structured fields.
     """
 
-    path = Path(
-        path
-    )
+    path = Path(path)
 
-    document_name = path.name
+    # Preserve the user-visible filename instead of the UUID.
+    document_name = original_filename or path.name
 
     evidence: list[dict[str, Any]] = []
 
@@ -3141,56 +3158,66 @@ def process_docx(
         "evidence": evidence,
     }
 
-
 # ============================================================
 # GENERIC DOCUMENT PROCESSOR
 # ============================================================
 
 def process_document(
-    path: str | Path
+    path: str | Path,
+    original_filename: str | None = None,
 ) -> dict[str, Any]:
-
     """
     Main document processing entry point.
 
     Supported:
-
-    PDF
-    DOCX
-    JPG
-    JPEG
-    PNG
+    - PDF
+    - DOCX
+    - JPG
+    - JPEG
+    - PNG
     """
 
-    path = Path(
-        path
-    )
+    path = Path(path)
 
     if not path.exists():
-
         raise FileNotFoundError(
             f"Document not found: {path}"
         )
 
-    extension = (
-        path.suffix.lower()
-    )
+    extension = path.suffix.lower()
 
     if extension not in SUPPORTED_EXTENSIONS:
-
         raise ValueError(
-            "Unsupported document type: "
-            f"{extension}"
+            f"Unsupported document type: {extension}"
         )
+
+    # PDF
+    if extension == ".pdf":
+        return process_pdf(
+            path,
+            original_filename=original_filename,
+        )
+
+    # DOCX
+    if extension == ".docx":
+        return process_docx(path)
+
+    # IMAGE
+    if extension in {".jpg", ".jpeg", ".png"}:
+        return process_image(path)
+
+    raise ValueError(
+        f"Unsupported document extension: {extension}"
+    )
 
     # ========================================================
     # PDF
     # ========================================================
 
     if extension == ".pdf":
-
         return process_pdf(
-            path
+            path,
+            original_filename=original_filename,
         )
 
     # ========================================================

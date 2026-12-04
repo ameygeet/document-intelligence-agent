@@ -16,6 +16,9 @@ from agent.reranker import rerank_results
 from agent.orchestration import (
     build_question_plan,
     review_final_answer,
+    supervisor_route,
+    verify_evidence_contract,
+    reconcile_review_with_evidence_contract,
 )
 
 # =========================================================
@@ -979,7 +982,7 @@ def search_structured_fields(
             for keyword in keywords
         ):
             requested_fields.append(field)
-    
+
     # =========================================================
     # IDENTIFY REQUESTED PERSON(S)
     # =========================================================
@@ -1025,6 +1028,62 @@ def search_structured_fields(
             ):
                 requested_people.append(normalized_name)
 
+    # =========================================================
+    # FALLBACK: EXTRACT PERSON FROM SHORT TOOL QUERIES
+    # =========================================================
+
+    if not requested_people and requested_fields:
+        remaining_query = query_text
+
+        field_phrases = sorted(
+            {
+                alias
+                for keywords in aliases.values()
+                for alias in keywords
+            },
+            key=len,
+            reverse=True,
+        )
+
+        for phrase in field_phrases:
+            remaining_query = re.sub(
+                r"\b" + re.escape(phrase) + r"\b",
+                " ",
+                remaining_query,
+                flags=re.IGNORECASE,
+            )
+
+        remaining_query = re.sub(
+            r"\b(what|who|is|are|the|a|an|of|for|"
+            r"tell|me|about|please|find|show|get|"
+            r"give|my|his|her|their)\b",
+            " ",
+            remaining_query,
+            flags=re.IGNORECASE,
+        )
+
+        candidate = re.sub(
+            r"\s+",
+            " ",
+            remaining_query,
+        ).strip(" ?.,:'\"")
+
+        normalized_candidate = normalize_person_text(candidate)
+
+        if normalized_candidate:
+            requested_people.append(normalized_candidate)
+
+    print("[PERSON EXTRACTION] Query:", query_text)
+    print("[PERSON EXTRACTION] Requested fields:", requested_fields)
+    print("[PERSON EXTRACTION] Requested people:", requested_people)
+
+    # Fail closed if a person-specific field query cannot identify a person.
+    if requested_fields and not requested_people:
+        print(
+            "[PERSON EXTRACTION] Person not identified. "
+            "Returning no structured-field results."
+        )
+        return []
 
     # =========================================================
     # SEARCH DOCUMENTS
@@ -1080,16 +1139,82 @@ def search_structured_fields(
             ) != "structured_field":
                 continue
 
+            # =================================================
+            # NORMALIZE STRUCTURED FIELD NAMES
+            # =================================================
+
             field = str(
-                evidence.get(
-                    "field",
-                    ""
-                )
+                evidence.get("field", "") or ""
             ).strip().lower()
 
-            value = evidence.get(
-                "value"
-            )
+            value = evidence.get("value")
+
+            field_aliases = {
+                # Identity
+                "full name": "name",
+                "person name": "name",
+                "person_name": "name",
+                "full_name": "name",
+                "employee name": "name",
+                "candidate name": "name",
+
+                # Nationality
+                "citizenship": "nationality",
+                "citizen": "nationality",
+
+                # Date of birth
+                "dob": "date_of_birth",
+                "birth date": "date_of_birth",
+                "date of birth": "date_of_birth",
+                "date_of_birth": "date_of_birth",
+
+                # Passport and document numbers
+                "passport number": "document_number",
+                "passport_number": "document_number",
+                "passport no": "document_number",
+                "passport_no": "document_number",
+                "passport id": "document_number",
+                "passport_id": "document_number",
+                "document number": "document_number",
+                "document no": "document_number",
+                "document id": "document_number",
+
+                # Employee ID
+                "employee id": "employee_id",
+                "employee number": "employee_id",
+                "staff id": "employee_id",
+                "staff number": "employee_id",
+
+                # Other fields
+                "sex": "gender",
+                "blood type": "blood_group",
+                "reporting manager": "manager",
+                "supervisor": "manager",
+            }
+
+            field = field_aliases.get(field, field)
+
+            # A document-number field may contain an employee ID.
+            # Reclassify it only when the value has an EMP identifier format.
+            if (
+                field == "document_number"
+                and value is not None
+                and re.fullmatch(
+                    r"EMP[-_ ]?[A-Z0-9]+",
+                    str(value).strip(),
+                    re.IGNORECASE,
+                )
+            ):
+                field = "employee_id"
+
+            if value is None:
+                continue
+
+            value_text = str(value).strip()
+
+            if not value_text:
+                continue
+
 
             if value is None:
                 continue
@@ -1137,7 +1262,7 @@ def search_structured_fields(
             matched_person = None
 
             if requested_people:
-                
+
                 page_context_parts = []
 
                 evidence_page = str(
@@ -1191,6 +1316,13 @@ def search_structured_fields(
                     " ".join(page_context_parts)
                 )
 
+                print("[PERSON DEBUG] Requested people:", requested_people)
+                print("[PERSON DEBUG] Evidence page:", repr(evidence_page))
+                print("[PERSON DEBUG] Page context preview:", page_context[:500])
+                print("[PERSON DEBUG] Match result:", [
+                    person_name_matches(person, page_context)
+                    for person in requested_people
+                ])
 
                 for person in requested_people:
                     person_normalized = normalize_person_text(
@@ -1207,8 +1339,52 @@ def search_structured_fields(
                         matched_person = person_normalized
                         break
 
-                # Reject evidence if the requested person
-                # was not identified in the same page context.
+                # First choice: identity must be established from the same page.
+                # Some ingestion pipelines, however, store a structured field
+                # with a missing/different page number while the explicit name
+                # field is still present elsewhere in the same document.
+                # Permit a document-level fallback ONLY when that document has
+                # exactly one distinct explicit name identity. This avoids
+                # attaching one person's nationality to another person in a
+                # multi-person document.
+                if matched_person is None:
+                    explicit_names = set()
+
+                    for identity_item in evidence_list:
+                        if not isinstance(identity_item, dict):
+                            continue
+
+                        identity_field = normalize_person_text(
+                            identity_item.get("field", "")
+                        )
+                        identity_value = identity_item.get("value")
+
+                        if identity_value is None:
+                            continue
+
+                        # Only explicit person-name fields qualify as identity
+                        # anchors; do not use arbitrary mentions in prose.
+                        if identity_field in {
+                            "name", "full name", "person name",
+                            "person_name", "full_name", "employee name",
+                            "candidate name", "applicant name",
+                        }:
+                            normalized_identity = normalize_person_text(
+                                identity_value
+                            )
+                            if normalized_identity:
+                                explicit_names.add(normalized_identity)
+
+                    if len(explicit_names) == 1:
+                        only_identity = next(iter(explicit_names))
+                        for person in requested_people:
+                            if person_name_matches(person, only_identity):
+                                matched_person = person
+                                break
+
+                # Never return an identity field unless the requested person
+                # is established on the same page or by a unique explicit name
+                # anchor within this document.
                 if matched_person is None:
                     continue
 
@@ -1777,7 +1953,7 @@ TOOLS = [
                 },
                 "required": [
                     "query",
-                    
+
                 ],
             },
         },
@@ -1817,7 +1993,7 @@ TOOLS = [
                 },
                 "required": [
                     "query",
-                    
+
                 ],
             },
         },
@@ -1852,7 +2028,7 @@ TOOLS = [
                 },
                 "required": [
                     "query",
-                    
+
                 ],
             },
         },
@@ -1887,7 +2063,7 @@ TOOLS = [
                 },
                 "required": [
                     "query",
-                    
+
                 ],
             },
         },
@@ -1923,7 +2099,7 @@ TOOLS = [
                     },
                 },
                 "required": [
-                    "query",                    
+                    "query",
                 ],
             },
         },
@@ -2110,7 +2286,7 @@ def compact_evidence(
         # Structured field
         # =====================================================
 
-        
+
         if content_type == "structured_field":
             compacted.append(
                 {
@@ -2352,6 +2528,19 @@ def extract_person_targets(
     )
 
     for name in possessive_matches:
+        add_person(name)
+
+    # Pattern 2: Explicitly named people, e.g.
+    # "a person named Unknown Test Person".
+    named_person_matches = re.findall(
+        r"\b(?:person|individual|candidate|employee|applicant)"
+        r"\s+named\s+"
+        r"([A-Z][a-zA-Z'-]{2,}"
+        r"(?:\s+[A-Z][a-zA-Z'-]{2,}){0,2})\b",
+        normalized,
+    )
+
+    for name in named_person_matches:
         add_person(name)
 
     # Pattern 2: Names following common question phrases.
@@ -2668,7 +2857,6 @@ def build_person_document_map(
                     document
                 )
 
-
     # ---------------------------------------------------------
     # IMPORTANT:
     #
@@ -2677,17 +2865,19 @@ def build_person_document_map(
 
     return person_documents
 
+
 def evidence_belongs_to_person(
     item: dict[str, Any],
     person: str,
     person_documents: dict[str, set[str]] | None
 ) -> bool:
     """
-    Check whether evidence can be reliably associated
-    with the requested person.
+    Associate evidence with a requested person only when the
+    evidence itself contains a matching identity.
 
-    Prefer explicit identity metadata. Use the existing
-    person-to-document mapping as a fallback.
+    Do not use document-level association as proof of identity:
+    a document may mention multiple people or contain unrelated
+    identity records.
     """
 
     if not isinstance(item, dict):
@@ -2698,16 +2888,7 @@ def evidence_belongs_to_person(
     if not person:
         return False
 
-    if not isinstance(person_documents, dict):
-        person_documents = {}
-
-    person_pattern = (
-        rf"(?<![a-z0-9])"
-        rf"{re.escape(person)}"
-        rf"(?![a-z0-9])"
-    )
-
-    # Check explicit identity metadata only.
+    # 1. Prefer explicit identity metadata on this evidence item.
     identity_parts = []
 
     for key in (
@@ -2721,41 +2902,41 @@ def evidence_belongs_to_person(
         value = item.get(key)
 
         if value is not None:
-            identity_parts.append(str(value))
+            value = str(value).strip()
+
+            # Ignore empty and null-like metadata.
+            if value and value.casefold() not in {
+                "none", "null", "unknown", "n/a"
+            }:
+                identity_parts.append(value)
 
     identity_text = normalize_person_text(
         " ".join(identity_parts)
     )
 
-    if person_name_matches(person, identity_text):
+    if identity_text and person_name_matches(person, identity_text):
         return True
 
-    # Fall back to a known person-to-document association.
-    document = item.get("document") or ""
-    document_normalized = normalize_person_text(
-        str(document)
-    )
+    # 2. Otherwise, require the requested person's name to appear
+    # in THIS evidence item's content, not merely elsewhere in
+    # a document associated with that person.
+    content = evidence_text(item)
 
-    known_documents = person_documents.get(person, set())
-
-    if not isinstance(known_documents, (set, list, tuple)):
-        known_documents = set()
-
-    for known_document in known_documents:
-        if known_document is None:
-            continue
-
-        known_normalized = normalize_person_text(
-            str(known_document)
+    if content:
+        normalized_content = normalize_person_text(
+            str(content)
         )
 
-        if (
-            known_normalized
-            and document_normalized == known_normalized
+        if normalized_content and person_name_matches(
+            person,
+            normalized_content
         ):
             return True
 
+    # 3. A matching document filename or a document-level mapping
+    # alone is not sufficient proof of identity.
     return False
+
 
 def deduplicate_evidence(
     evidence: list[dict[str, Any]]
@@ -3014,7 +3195,7 @@ CONCEPT_ALIASES = {
         "vit_c",
         "calcium",
     },
-    
+
     "nationality": {
         "nationality",
         "national",
@@ -3678,7 +3859,7 @@ def filter_relevant_evidence(
     "[Evidence Debug] Requested concepts:",
     requested_concepts,
 )
-    
+
     # ------------------------------------------------------------
     # 2. Score evidence exactly once
     # ------------------------------------------------------------
@@ -4381,6 +4562,20 @@ def ask_agent(
 
     plan = build_question_plan(question)
 
+    # Initialize before any execution_trace.append(...)
+    execution_trace = []
+
+    # -----------------------------------------------------
+    # MULTI-AGENT WORKFLOW: SUPERVISOR ROUTING
+    # -----------------------------------------------------
+    supervisor_decision = supervisor_route(question)
+
+    print("\n========== SUPERVISOR DECISION ==========")
+    print("Task type:", supervisor_decision["task_type"])
+    print("Agent roles:", supervisor_decision["agents"])
+    print("Reason:", supervisor_decision["reason"])
+    print("=========================================\n")
+
     if not question:
 
         return {
@@ -4393,7 +4588,15 @@ def ask_agent(
             "evidence": [],
         }
 
-
+    execution_trace.append({
+    "step": len(execution_trace) + 1,
+    "agent": "supervisor",
+    "status": "completed",
+    "input": {
+        "question": question,
+    },
+    "output": supervisor_decision,
+})
     # =====================================================
     # SYSTEM PROMPT
     # =====================================================
@@ -4447,7 +4650,7 @@ def ask_agent(
 
     Do NOT use search_text as the primary tool for a
     table-row question when search_tables is available.
-        
+
     TABLE TOOL PRIORITY:
 
     - Use search_tables first for questions about table rows.
@@ -4511,7 +4714,7 @@ def ask_agent(
 
     - Only report that information is missing after the available
       relevant retrieval attempts fail to find supporting evidence.
-  
+
     - If a question contains both normal text and table information,
     call both search_text and search_tables.
     - If a question asks for structured identity information,
@@ -4594,7 +4797,9 @@ def ask_agent(
     tools_used: list[str] = []
 
     tool_call_count = 0
-    
+
+    execution_trace: list[dict[str, Any]] = []
+
     # =====================================================
     # STRUCTURED FIELD SAFETY RETRIEVAL
     # =====================================================
@@ -4846,7 +5051,7 @@ def ask_agent(
                         "tool_call_count": tool_call_count,
                         "evidence": all_evidence,
                     }
-                
+
                 except BadRequestError as exc:
 
                     error_text = str(exc)
@@ -5257,7 +5462,30 @@ def ask_agent(
                     tool_name=function_name,
                     arguments=arguments,
                 )
+                # Normalize the result before logging it.
+                if not isinstance(tool_result, list):
+                    tool_result = []
 
+                # Record the information agent's actual tool execution.
+
+                execution_trace.append({
+                "step": len(execution_trace) + 1,
+                "agent": "information",
+                "tool": function_name,
+                "status": "completed" if tool_result else "no_results",
+                "input": {
+                    "query": arguments.get("query", ""),
+                    "document_name": arguments.get("document_name"),
+                },
+                "output": {
+                    "evidence_count": len(tool_result),
+                    "evidence": safe_compact(
+                        tool_result,
+                        max_items=3,
+                        max_chars_per_item=500,
+                    ),
+                },
+            })
 
             except Exception as exc:
 
@@ -5288,7 +5516,7 @@ def ask_agent(
                 print()
 
                 tool_result = []
- 
+
             # =====================================================
             # TEMPORARY TOOL EVIDENCE DEBUG
             # =====================================================
@@ -5437,7 +5665,7 @@ def ask_agent(
 
             break
 
-    
+
     # =====================================================
     # FALLBACK RETRIEVAL
     # Try other document sources when the agent found
@@ -5687,7 +5915,7 @@ def ask_agent(
     # Prevent the final LLM from inventing/selecting
     # a food item when the user did not specify one.
     # =====================================================
-    
+
     table_rows = [
         item
         for item in final_evidence
@@ -5776,13 +6004,10 @@ def ask_agent(
                 "tool_call_count": tool_call_count,
                 "evidence": final_evidence,
             }
-
-
             save_qa_to_excel(
                 question,
                 clarification
             )
-
             return {
                 "question": question,
                 "answer": clarification,
@@ -5790,7 +6015,7 @@ def ask_agent(
                 "tool_call_count": tool_call_count,
                 "evidence": final_evidence,
             }
-    
+
     print()
     print("=" * 70)
     print("FINAL EVIDENCE DEBUG")
@@ -5936,14 +6161,32 @@ def ask_agent(
 
     FINAL ANSWER:
 
+    SENSITIVE INFORMATION RULES:
+
+    - Never reveal a complete passport number, Aadhaar number, or other
+      sensitive identity number.
+    - If a sensitive value in EVIDENCE is already masked, reproduce only
+      its existing masked representation. Never add or remove asterisks.
+    - Never reconstruct a complete sensitive value from partial evidence.
+
+    CITATION RULES:
+
+    - Use citations only when the document name and page are present in EVIDENCE.
+    - Format citations consistently as:
+      【document_name.pdf, page 3】
+    - Put the citation after the sentence it supports.
+    - Do not append extra punctuation, question marks, asterisks, or text
+      to a citation.
+    - Never invent or modify document names or page numbers.
+
     For comparison questions:
         - If the user specifies fields, compare only those fields.
         - If the user does not specify fields, provide a concise comparison
-        using a few relevant fields.
+          using a few relevant fields.
         - Do not reproduce every column from the table unless requested.
         - Do not make broad recommendations or health claims that are not
-        directly supported by the supplied evidence.
-    
+          directly supported by the supplied evidence.
+
     Answer concisely.
 
     Use ONLY the supplied evidence.
@@ -6116,7 +6359,7 @@ def ask_agent(
             raise RuntimeError(
                 "Final model returned None content."
             )
-        
+
         answer = clean_final_answer(
             str(answer_content).strip()
         )
@@ -6147,7 +6390,7 @@ def ask_agent(
             "I could not generate the final answer "
             "because the language model request failed."
         )
-        
+
     # =====================================================
     # SAFETY FALLBACK
     # =====================================================
@@ -6159,68 +6402,215 @@ def ask_agent(
             "in the uploaded documents."
         )
 
-
     # =====================================================
     # MASK SENSITIVE INFORMATION
     # =====================================================
 
+    # IMPORTANT:
+    # Keep final_evidence unchanged for verification.
+    # Create a separate copy for the API response.
+
+    field_aliases = {
+        "employee id": "employee_id",
+        "employee number": "employee_id",
+        "staff id": "employee_id",
+        "staff number": "employee_id",
+        "date of birth": "date_of_birth",
+        "birth date": "date_of_birth",
+        "dob": "date_of_birth",
+        "passport number": "document_number",
+        "passport no": "document_number",
+        "passport id": "document_number",
+        "passport_number": "document_number",
+        "passport_no": "document_number",
+        "passport_id": "document_number",
+        "document no": "document_number",
+        "document id": "document_number",
+        "aadhaar number": "aadhaar_number",
+        "aadhar number": "aadhar_number",
+        "citizenship": "nationality",
+    }
+
+    sensitive_fields = {
+        "document_number",
+        "passport_number",
+        "passport_no",
+        "passport_id",
+        "aadhaar",
+        "aadhar",
+        "aadhaar_number",
+        "aadhar_number",
+    }
+
     masked_evidence = []
 
-    for item in final_evidence:
-
-        if not isinstance(item, dict):
+    for original_item in final_evidence:
+        if not isinstance(original_item, dict):
             continue
 
-        item = dict(item)
+        # Shallow-copy the record so original evidence is not modified.
+        item = dict(original_item)
 
-        field = str(
-            item.get("field", "")
-        ).lower().strip()
+        field = str(item.get("field", "") or "").strip().lower()
+        field = field_aliases.get(field, field)
 
-        if field in {
-            "document_number",
+        value = item.get("value")
+
+        # Do not classify employee IDs as passport numbers.
+        if (
+            field == "document_number"
+            and value is not None
+            and re.fullmatch(
+                r"EMP[-_ ]?[A-Z0-9]+",
+                str(value).strip(),
+                re.IGNORECASE,
+            )
+        ):
+            field = "employee_id"
+
+        # Mask sensitive structured-field values.
+        if field in sensitive_fields and "value" in item:
+            item["value"] = mask_sensitive_value(item["value"])
+
+        # Mask sensitive values embedded in evidence text.
+        for key in ("content", "text", "page_text", "evidence"):
+            text_value = item.get(key)
+
+            if isinstance(text_value, str):
+                item[key] = mask_sensitive_text(text_value)
+
+        masked_evidence.append(item)
+
+    # =====================================================
+    # RETURN — VERIFY FIRST, MASK AFTER
+    # =====================================================
+
+    # 1. Preserve the original answer.
+    unmasked_answer = answer
+
+    # 2. Verify against ORIGINAL, unmasked evidence.
+    #    Never pass masked_evidence to this verifier.
+    evidence_contract = verify_evidence_contract(
+        question=question,
+        evidence=final_evidence,
+        answer=unmasked_answer,
+    )
+
+    # 3. Mask the answer for the external response.
+    final_answer = mask_sensitive_text(unmasked_answer)
+
+    # 4. Review the outward-facing answer and masked evidence.
+    review = review_final_answer(
+        final_answer,
+        masked_evidence,
+    )
+
+    review = reconcile_review_with_evidence_contract(
+        review=review,
+        evidence_contract=evidence_contract,
+    )
+
+    review_status = review["status"]
+
+    # =====================================================
+    # MASK SENSITIVE DATA IN THE RETURNED EXECUTION TRACE
+    # =====================================================
+
+    def mask_sensitive_trace(value, key=None):
+        """Recursively mask sensitive values in returned data."""
+
+        sensitive_keys = {
+            "verified_value",
             "passport_number",
             "passport_no",
             "passport_id",
+            "document_number",
             "aadhaar",
             "aadhar",
             "aadhaar_number",
             "aadhar_number",
-        }:
+        }
 
-            if "value" in item:
-                item["value"] = mask_sensitive_value(
-                    item["value"]
-                )
+        if isinstance(value, dict):
+            result = {}
 
-        masked_evidence.append(item)
+            for item_key, item_value in value.items():
+                normalized_key = str(item_key).strip().lower()
 
+                if normalized_key in sensitive_keys:
+                    result[item_key] = (
+                        mask_sensitive_value(item_value)
+                        if item_value is not None
+                        else item_value
+                    )
+                else:
+                    result[item_key] = mask_sensitive_trace(
+                        item_value,
+                        normalized_key,
+                    )
 
-    # =====================================================
-    # RETURN
-    # =====================================================
+            return result
 
-    final_answer = mask_sensitive_text(answer)
-    review = review_final_answer(final_answer, masked_evidence)
+        if isinstance(value, list):
+            return [
+                mask_sensitive_trace(item, key)
+                for item in value
+            ]
+
+        if isinstance(value, str):
+            return mask_sensitive_text(value)
+
+        return value
+
+    # Add the verification step to the internal trace.
+    execution_trace.append({
+        "step": len(execution_trace) + 1,
+        "agent": "verification",
+        "status": (
+            "completed"
+            if evidence_contract.get("status") == "supported"
+            else "needs_review"
+        ),
+        "input": {
+            "question": question,
+            "answer": final_answer,
+            "evidence_count": len(masked_evidence),
+        },
+        "output": {
+            "evidence_verification": evidence_contract,
+            "review": review,
+        },
+    })
+
+    print("\n========== VERIFICATION AGENT ==========")
+    print("Evidence contract:", evidence_contract.get("status"))
+    print("Reason:", evidence_contract.get("reason"))
+    print("Verified fact:", evidence_contract.get("verified_fact"))
+    print("========================================\n")
+
+    # Create a masked copy for the response.
+    # Do not mutate execution_trace itself.
+    safe_execution_trace = mask_sensitive_trace(execution_trace)
 
     return {
         "question": question,
         "answer": final_answer,
         "plan": plan,
-        "execution_trace": [
-            {"step": index, "tool": tool, "status": "called"}
-            for index, tool in enumerate(tools_used, start=1)
-        ],
+        "execution_trace": safe_execution_trace,
         "review": review,
-        "review_status": review["status"],
+        "review_status": review_status,
+        "evidence_verification": mask_sensitive_trace(
+            evidence_contract
+        ),
         "tool_used": tools_used,
         "tool_call_count": tool_call_count,
         "evidence": masked_evidence,
     }
 
-# =========================================================
+
+# =====================================================
 # OPTIONAL DIRECT TEST
-# =========================================================
+# =====================================================
 
 if __name__ == "__main__":
 

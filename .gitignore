@@ -43,3 +43,26 @@ documents.json
 
 # Local vector database
 vector_db/
+
+# Backup files
+*.backup
+*.bak
+backup_*/
+
+# Temporary inspection and analysis files
+*_inspection.txt
+*_inspection_*.txt
+ask_agent_flow.txt
+multi_agent_design.txt
+find_functions.py
+test_review.py
+test_verification.py
+
+# Editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local-only debugging endpoints
+local_debug_routes.py
